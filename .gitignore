@@ -10,3 +10,5 @@ uploads/
 .DS_Store
 .vercel/
 backend/test-db.js
+.vercel
+.env*
