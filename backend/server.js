@@ -1,237 +1,298 @@
-const express = require('express');
+﻿const express = require('express');
 const cors = require('cors');
 const multer = require('multer');
 const path = require('path');
-const db = require('./database');
 const fs = require('fs');
 require('dotenv').config();
-const { createClient } = require('@supabase/supabase-js');
 
-// --- TELEGRAM BOT SOZLAMALARI ---
-const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || "8898043020:AAFsCUU4GAyfkbAWLvDE2yLo6NOd1HgPtBI"; 
-const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID || "7396412793";
-
-const sendTelegramMessage = (message) => {
-    if (!TELEGRAM_BOT_TOKEN || TELEGRAM_BOT_TOKEN === "SIZNING_BOT_TOKENINGIZ_SHU_YERGA") return;
-    const url = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`;
-    fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ chat_id: TELEGRAM_CHAT_ID, text: message, parse_mode: 'HTML' })
-    }).catch(err => console.error("Telegram bot xatosi:", err));
-};
+const dbModule = require('./database');
+const isPg = dbModule.type === 'pg';
 
 const app = express();
 const PORT = process.env.PORT || 5000;
 
-app.use(cors());
-app.use(express.json());
-app.use('/uploads', express.static(path.join(__dirname, 'public/uploads')));
+const quoteColumn = (name) => (isPg ? `"${name}"` : name);
+const returningId = () => (isPg ? ' RETURNING id' : '');
 
-// --- SUPABASE SETUP ---
-const supabase = createClient(
-    process.env.SUPABASE_URL || 'https://xyz.supabase.co',
-    process.env.SUPABASE_ANON_KEY || 'xyz'
-);
+const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
+const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID;
 
-// Multer memory storage
-const storage = multer.memoryStorage();
-const upload = multer({ storage });
+const sendTelegramMessage = (message) => {
+    if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) return;
 
-const uploadToSupabase = async (file) => {
-    if (!file) return null;
-    const fileName = `${Date.now()}_${file.originalname.replace(/\s+/g, '_')}`;
-    const { data, error } = await supabase.storage
-        .from('products')
-        .upload(fileName, file.buffer, {
-            contentType: file.mimetype
-        });
-        
-    if (error) {
-        console.error("Supabase upload error:", error);
-        return null;
-    }
-    
-    const { data: publicUrlData } = supabase.storage
-        .from('products')
-        .getPublicUrl(fileName);
-        
-    return publicUrlData.publicUrl;
+    const url = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`;
+    fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            chat_id: TELEGRAM_CHAT_ID,
+            text: message,
+            parse_mode: 'HTML'
+        })
+    }).catch((err) => console.error('Telegram bot error:', err.message));
 };
 
-// --- PRODUCT ROUTES ---
+const handleError = (res, err) => {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+};
+
+app.use(cors());
+app.use(express.json());
+
+let uploadToStorage;
+
+if (isPg && process.env.SUPABASE_URL && process.env.SUPABASE_ANON_KEY) {
+    const { createClient } = require('@supabase/supabase-js');
+    const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_ANON_KEY);
+    const upload = multer({ storage: multer.memoryStorage() });
+
+    uploadToStorage = async (file) => {
+        if (!file) return null;
+
+        const safeOriginalName = file.originalname.replace(/\s+/g, '_');
+        const fileName = `${Date.now()}_${safeOriginalName}`;
+        const { error } = await supabase.storage
+            .from('products')
+            .upload(fileName, file.buffer, { contentType: file.mimetype });
+
+        if (error) {
+            console.error('Supabase upload error:', error.message);
+            return null;
+        }
+
+        const { data } = supabase.storage.from('products').getPublicUrl(fileName);
+        return data.publicUrl;
+    };
+
+    app.set('upload', upload.single('image'));
+    console.log('Supabase Storage connected.');
+} else {
+    const uploadDir = path.join(__dirname, 'public/uploads');
+    if (!fs.existsSync(uploadDir)) fs.mkdirSync(uploadDir, { recursive: true });
+
+    app.use('/uploads', express.static(uploadDir));
+
+    const diskStorage = multer.diskStorage({
+        destination: (req, file, cb) => cb(null, uploadDir),
+        filename: (req, file, cb) => cb(null, Date.now() + path.extname(file.originalname))
+    });
+    const upload = multer({ storage: diskStorage });
+
+    uploadToStorage = async (file) => {
+        if (!file) return null;
+        return `/uploads/${file.filename}`;
+    };
+
+    app.set('upload', upload.single('image'));
+}
+
+const dbQuery = (sql, params = []) => {
+    if (isPg) {
+        let index = 0;
+        const pgSql = sql.replace(/\?/g, () => `$${++index}`);
+        return dbModule.query(pgSql, params);
+    }
+
+    const db = dbModule.db;
+    return new Promise((resolve, reject) => {
+        if (sql.trim().toUpperCase().startsWith('SELECT')) {
+            db.all(sql, params, (err, rows) => {
+                if (err) return reject(err);
+                resolve({ rows, rowCount: rows.length });
+            });
+            return;
+        }
+
+        db.run(sql, params, function runCallback(err) {
+            if (err) return reject(err);
+            resolve({
+                rows: [{ id: this.lastID }],
+                rowCount: this.changes,
+                lastID: this.lastID
+            });
+        });
+    });
+};
+
+app.get('/api/health', (req, res) => {
+    res.json({ ok: true, database: isPg ? 'postgres' : 'sqlite' });
+});
+
 app.get('/api/products', async (req, res) => {
     try {
-        const result = await db.query('SELECT * FROM Products ORDER BY id ASC');
+        const result = await dbQuery('SELECT * FROM Products ORDER BY id ASC');
         res.json(result.rows);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        handleError(res, err);
     }
 });
 
-app.post('/api/products', upload.single('image'), async (req, res) => {
+app.post('/api/products', (req, res, next) => {
+    app.get('upload')(req, res, next);
+}, async (req, res) => {
     try {
         const { name, description, price, status, isTop } = req.body;
-        let imageUrl = null;
-        if (req.file) {
-            imageUrl = await uploadToSupabase(req.file);
-        }
-        
-        const isTopVal = isTop === 'true' || isTop === true;
-        const query = `INSERT INTO Products (name, description, price, image, status, "isTop") VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`;
-        const result = await db.query(query, [name, description, price, imageUrl, status || 'Mavjud', isTopVal]);
-        res.json(result.rows[0]);
+        const imageUrl = await uploadToStorage(req.file);
+        const isTopVal = isTop === 'true' || isTop === true ? (isPg ? true : 1) : (isPg ? false : 0);
+        const sql = `INSERT INTO Products (name, description, price, image, status, ${quoteColumn('isTop')}) VALUES (?, ?, ?, ?, ?, ?)${returningId()}`;
+        const result = await dbQuery(sql, [name, description, price, imageUrl, status || 'Mavjud', isTopVal]);
+
+        res.json({
+            id: result.lastID || result.rows[0]?.id,
+            name,
+            description,
+            price,
+            image: imageUrl,
+            status: status || 'Mavjud',
+            isTop: isTopVal
+        });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        handleError(res, err);
     }
 });
 
-app.put('/api/products/:id', upload.single('image'), async (req, res) => {
+app.put('/api/products/:id', (req, res, next) => {
+    app.get('upload')(req, res, next);
+}, async (req, res) => {
     try {
         const { id } = req.params;
         const { name, description, price, status, isTop } = req.body;
-        const isTopVal = isTop === 'true' || isTop === true;
-        
-        let query, params;
-        if (req.file) {
-            const imageUrl = await uploadToSupabase(req.file);
-            query = `UPDATE Products SET name = $1, description = $2, price = $3, image = $4, status = $5, "isTop" = $6 WHERE id = $7 RETURNING *`;
-            params = [name, description, price, imageUrl, status, isTopVal, id];
-        } else {
-            query = `UPDATE Products SET name = $1, description = $2, price = $3, status = $4, "isTop" = $5 WHERE id = $6 RETURNING *`;
-            params = [name, description, price, status, isTopVal, id];
+        const imageUrl = req.file ? await uploadToStorage(req.file) : null;
+        const isTopVal = isTop === 'true' || isTop === true ? (isPg ? true : 1) : (isPg ? false : 0);
+
+        const fields = [
+            'name=?',
+            'description=?',
+            'price=?',
+            'status=?',
+            `${quoteColumn('isTop')}=?`
+        ];
+        const params = [name, description, price, status, isTopVal];
+
+        if (imageUrl) {
+            fields.splice(3, 0, 'image=?');
+            params.splice(3, 0, imageUrl);
         }
-        
-        const result = await db.query(query, params);
-        res.json({ updated: result.rowCount, product: result.rows[0] });
+
+        params.push(id);
+        const result = await dbQuery(`UPDATE Products SET ${fields.join(', ')} WHERE id=?`, params);
+        res.json({ updated: result.rowCount || 0 });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        handleError(res, err);
     }
 });
 
 app.delete('/api/products/:id', async (req, res) => {
     try {
-        const result = await db.query('DELETE FROM Products WHERE id = $1', [req.params.id]);
-        res.json({ deleted: result.rowCount });
+        const result = await dbQuery('DELETE FROM Products WHERE id=?', [req.params.id]);
+        res.json({ deleted: result.rowCount || 0 });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        handleError(res, err);
     }
 });
 
-// --- ORDER ROUTES ---
 app.get('/api/orders', async (req, res) => {
     try {
-        const ordersRes = await db.query('SELECT * FROM Orders ORDER BY "createdAt" DESC');
-        const itemsRes = await db.query('SELECT * FROM OrderItems');
-        const productsRes = await db.query('SELECT id, name FROM Products');
-        
-        const orders = ordersRes.rows;
-        const items = itemsRes.rows;
-        const products = productsRes.rows;
-        
-        const ordersWithItems = orders.map(order => {
-            const orderItems = items.filter(item => item.orderId === order.id).map(item => {
-                const product = products.find(p => p.id === item.productId);
-                return { ...item, productName: product ? product.name : "Noma'lum mahsulot" };
-            });
+        const ordersResult = await dbQuery(`SELECT * FROM Orders ORDER BY ${quoteColumn('createdAt')} DESC`);
+        const itemsResult = await dbQuery('SELECT * FROM OrderItems');
+        const productsResult = await dbQuery('SELECT id, name FROM Products');
+
+        const ordersWithItems = ordersResult.rows.map((order) => {
+            const orderItems = itemsResult.rows
+                .filter((item) => item.orderId === order.id)
+                .map((item) => {
+                    const product = productsResult.rows.find((p) => p.id === item.productId);
+                    return { ...item, productName: product ? product.name : "Noma'lum mahsulot" };
+                });
+
             return { ...order, items: orderItems };
         });
-        
+
         res.json(ordersWithItems);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        handleError(res, err);
     }
 });
 
 app.post('/api/orders', async (req, res) => {
     try {
         const { customerName, phone, deliveryType, address, paymentType, totalAmount, items } = req.body;
-        
-        const orderRes = await db.query(
-            `INSERT INTO Orders ("customerName", phone, "deliveryType", address, "paymentType", "totalAmount") VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
-            [customerName, phone, deliveryType, address, paymentType, totalAmount]
-        );
-        const orderId = orderRes.rows[0].id;
-        
+        const sql = `INSERT INTO Orders (${quoteColumn('customerName')}, phone, ${quoteColumn('deliveryType')}, address, ${quoteColumn('paymentType')}, ${quoteColumn('totalAmount')}) VALUES (?, ?, ?, ?, ?, ?)${returningId()}`;
+        const result = await dbQuery(sql, [customerName, phone, deliveryType, address, paymentType, totalAmount]);
+        const orderId = result.lastID || result.rows[0]?.id;
+
         if (items && items.length > 0) {
             for (const item of items) {
-                await db.query(
-                    'INSERT INTO OrderItems ("orderId", "productId", quantity, price) VALUES ($1, $2, $3, $4)',
+                await dbQuery(
+                    `INSERT INTO OrderItems (${quoteColumn('orderId')}, ${quoteColumn('productId')}, quantity, price) VALUES (?, ?, ?, ?)`,
                     [orderId, item.productId, item.quantity, item.price]
                 );
             }
-            
-            const productsRes = await db.query('SELECT id, name FROM Products');
-            const products = productsRes.rows;
-            let orderDetails = items.map(item => {
-                const prod = products.find(p => p.id === item.productId);
-                return `▪️ ${prod ? prod.name : "Taom"} x ${item.quantity} ta - ${item.price} so'm`;
+
+            const productsResult = await dbQuery('SELECT id, name FROM Products');
+            const orderDetails = items.map((item) => {
+                const product = productsResult.rows.find((p) => p.id === item.productId);
+                return `- ${product ? product.name : 'Taom'} x ${item.quantity} ta - ${item.price} so'm`;
             }).join('\n');
-            
-            const message = `
-🔔 <b>YANGI BUYURTMA #${orderId}</b>
 
-👤 <b>Mijoz:</b> ${customerName}
-📞 <b>Tel:</b> ${phone}
-🚚 <b>Tur:</b> ${deliveryType}
-📍 <b>Manzil:</b> ${address || '-'}
-💳 <b>To'lov turi:</b> ${paymentType}
+            sendTelegramMessage(`
+<b>YANGI BUYURTMA #${orderId}</b>
 
-🛒 <b>Buyurtmalar:</b>
+<b>Mijoz:</b> ${customerName}
+<b>Tel:</b> ${phone}
+<b>Tur:</b> ${deliveryType}
+<b>Manzil:</b> ${address || '-'}
+<b>To'lov turi:</b> ${paymentType}
+
+<b>Buyurtmalar:</b>
 ${orderDetails}
 
-💰 <b>Umumiy summa:</b> ${totalAmount} so'm
-`;
-            sendTelegramMessage(message);
+<b>Umumiy summa:</b> ${totalAmount} so'm`);
         } else {
-             const message = `
-🔔 <b>YANGI BUYURTMA #${orderId}</b>
-👤 <b>Mijoz:</b> ${customerName}
-📞 <b>Tel:</b> ${phone}
-💰 <b>Umumiy summa:</b> ${totalAmount} so'm
-`;
-             sendTelegramMessage(message);
+            sendTelegramMessage(`<b>YANGI BUYURTMA #${orderId}</b>\n${customerName}\n${phone}\n${totalAmount} so'm`);
         }
-        
+
         res.json({ orderId, status: 'Kutilmoqda' });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        handleError(res, err);
     }
 });
 
 app.put('/api/orders/:id/status', async (req, res) => {
     try {
-        const { id } = req.params;
-        const { status } = req.body;
-        const result = await db.query('UPDATE Orders SET status = $1 WHERE id = $2', [status, id]);
-        res.json({ updated: result.rowCount });
+        const result = await dbQuery('UPDATE Orders SET status=? WHERE id=?', [req.body.status, req.params.id]);
+        res.json({ updated: result.rowCount || 0 });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        handleError(res, err);
     }
 });
 
-// --- DASHBOARD STATS ---
 app.get('/api/stats', async (req, res) => {
     try {
-        const stats = {};
-        const totalOrdersRes = await db.query('SELECT COUNT(*) as total FROM Orders');
-        stats.totalOrders = parseInt(totalOrdersRes.rows[0].total) || 0;
-        
-        const pendingOrdersRes = await db.query("SELECT COUNT(*) as pending FROM Orders WHERE status = 'Kutilmoqda'");
-        stats.pendingOrders = parseInt(pendingOrdersRes.rows[0].pending) || 0;
-        
-        const totalRevenueRes = await db.query("SELECT SUM(\"totalAmount\") as totalrevenue FROM Orders WHERE status != 'Bekor qilingan'");
-        stats.totalRevenue = parseInt(totalRevenueRes.rows[0].totalrevenue) || 0;
-        
-        const totalProductsRes = await db.query("SELECT COUNT(*) as totalproducts FROM Products");
-        stats.totalProducts = parseInt(totalProductsRes.rows[0].totalproducts) || 0;
-        
-        res.json(stats);
+        const [total, pending, revenue, products] = await Promise.all([
+            dbQuery('SELECT COUNT(*) as total FROM Orders'),
+            dbQuery("SELECT COUNT(*) as pending FROM Orders WHERE status='Kutilmoqda'"),
+            dbQuery(`SELECT SUM(${quoteColumn('totalAmount')}) as totalRevenue FROM Orders WHERE status!='Bekor qilingan'`),
+            dbQuery('SELECT COUNT(*) as totalProducts FROM Products')
+        ]);
+
+        res.json({
+            totalOrders: parseInt(total.rows[0]?.total || 0, 10),
+            pendingOrders: parseInt(pending.rows[0]?.pending || 0, 10),
+            totalRevenue: parseInt(revenue.rows[0]?.totalrevenue || revenue.rows[0]?.totalRevenue || 0, 10),
+            totalProducts: parseInt(products.rows[0]?.totalproducts || products.rows[0]?.totalProducts || 0, 10)
+        });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        handleError(res, err);
     }
 });
 
-app.listen(PORT, () => {
-    console.log(`Server is running on http://localhost:${PORT}`);
-});
+if (require.main === module) {
+    app.listen(PORT, () => {
+        console.log(`Server running on http://localhost:${PORT}`);
+        console.log(`Database mode: ${isPg ? 'PostgreSQL' : 'SQLite'}`);
+    });
+}
+
+module.exports = app;
